@@ -3994,6 +3994,7 @@ fn keep_shown_slot<T: Clone>(
     old
 }
 
+#[allow(clippy::too_many_arguments)]
 fn release_dynamic_slots<T>(
     next: &Mutex<(u32, Vec<bool>)>,
     kept: &[Mutex<Option<T>>],
