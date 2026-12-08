@@ -846,7 +846,7 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
+        self.table_slots.iter_mut().flatten().for_each(SlotTable::reuse);
         for (_, mut b) in self.persistent.drain() {
             b.reuse();
             if self.built_pool.len() < BUILT_POOL_MOST {
@@ -1027,6 +1027,9 @@ impl Reads<'_> {
 struct SlotTable {
     table: u64,
     described: Described,
+    /// Whether this root slot was set or its table list built since the
+    /// previous list-end cleanup.
+    used: bool,
     built: Box<Built>,
 }
 
@@ -1064,6 +1067,13 @@ impl Built {
 }
 
 impl SlotTable {
+    /// Clears the table-list scratch only when this slot was touched.
+    fn reuse(&mut self) {
+        if std::mem::take(&mut self.used) {
+            self.built.reuse();
+        }
+    }
+
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
@@ -2444,6 +2454,7 @@ impl State {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
+        at.used = true;
         if let Some(layout) = crate::tablefill::noted(handle) {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
@@ -5189,8 +5200,11 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
+            // Most shaders do not read a table entry as a slot on its own.
+            // Avoid scanning every byte entry when the slot bitset is empty.
+            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
+            let bytes: &[TableSlot] = if takes_slots { &built.bytes } else { &[] };
+            let viewed: Vec<(u32, ResourceType)> = bytes
                 .iter()
                 .filter(|&&k| {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
@@ -5726,7 +5740,11 @@ impl State {
     /// persistent table's), made empty where there is none yet.
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
-            At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
+            At::Slot(slot) => {
+                let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
+                at.used = true;
+                &mut at.built
+            }
             At::Persistent(i) => {
                 let pool = &mut self.built_pool;
                 self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
@@ -5922,7 +5940,8 @@ impl State {
                             }
                         }
                     }
-                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    let texture = taken.is_texture();
+                    debug_assert_eq!(texture, crate::descriptor::host::is_texture_view(taken.view()));
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
@@ -7712,5 +7731,31 @@ mod tests {
     fn with_host_signature_returns_none_without_host_device() {
         assert!(!has_host_signature(0, 16));
         assert!(with_host_signature(0, 16, |_| ()).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod slot_table_tests {
+    use super::SlotTable;
+
+    /// A list-end cleanup empties a touched slot and skips an untouched one.
+    #[test]
+    fn an_empty_skips_a_slot_not_used_since_the_last() {
+        let mut slot = SlotTable { used: true, ..Default::default() };
+        slot.built.made = true;
+        slot.built.words.push(3);
+        slot.reuse();
+        assert!(!slot.built.made && slot.built.words.is_empty());
+
+        // An untouched slot is already empty and needs no second cleanup.
+        slot.built.words.push(7);
+        slot.reuse();
+        assert_eq!(slot.built.words, [7], "an unused slot's list is not touched");
+
+        // Once used again, its contents are cleared at the next list end.
+        slot.used = true;
+        slot.reuse();
+        assert!(slot.built.words.is_empty());
     }
 }
