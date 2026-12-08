@@ -846,7 +846,7 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(SlotTable::reuse);
+        release_table_slots(&mut self.table_slots, SLOT_HISTORY_KEEP_BYTES);
         for (_, mut b) in self.persistent.drain() {
             b.reuse();
             if self.built_pool.len() < BUILT_POOL_MOST {
@@ -1031,15 +1031,28 @@ struct SlotTable {
     /// previous list-end cleanup.
     used: bool,
     built: Box<Built>,
+    /// Recent alternate transient layouts, pointer-swapped with built.
+    #[allow(clippy::vec_box)]
+    history: Vec<Box<Built>>,
+    /// Cached memory retained by history after the last release.
+    history_bytes: usize,
+    /// Round-robin history entry to replace when all four are occupied.
+    next_evict: u8,
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
 const BUILT_KEEP_BYTES: usize = 4 << 10;
+/// Max aggregate memory retained by transient-layout history per State.
+const SLOT_HISTORY_KEEP_BYTES: usize = 256 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
 const BUILT_POOL_MOST: usize = 8;
 
+fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
 fn reuse_built_vec<T>(v: &mut Vec<T>) {
-    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
+    if vec_bytes(v) > BUILT_KEEP_BYTES {
         *v = Vec::new();
     } else {
         v.clear();
@@ -1047,6 +1060,20 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
 }
 
 impl Built {
+    /// Approximate heap bytes retained by this Built and its scratch vectors.
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(vec_bytes(&self.entries))
+            .saturating_add(vec_bytes(&self.owing))
+            .saturating_add(vec_bytes(&self.at))
+            .saturating_add(vec_bytes(&self.words))
+            .saturating_add(vec_bytes(&self.bytes))
+            .saturating_add(vec_bytes(&self.records))
+            .saturating_add(vec_bytes(&self.before))
+            .saturating_add(vec_bytes(&self.before_bytes))
+            .saturating_add(vec_bytes(&self.found))
+    }
+
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
@@ -1067,18 +1094,108 @@ impl Built {
 }
 
 impl SlotTable {
-    /// Clears the table-list scratch only when this slot was touched.
+    /// Releases the active and historical layouts when this slot was used.
     fn reuse(&mut self) {
-        if std::mem::take(&mut self.used) {
-            self.built.reuse();
+        if !std::mem::take(&mut self.used) {
+            return;
+        }
+        self.built.reuse();
+        let mut bytes = 0usize;
+        for old in &mut self.history {
+            old.reuse();
+            bytes = bytes.saturating_add(old.retained_bytes());
+        }
+        self.history_bytes = bytes;
+    }
+
+    fn evict_history_to_fit(&mut self, excess: &mut usize) {
+        while *excess > 0 {
+            let Some(old) = self.history.pop() else {
+                break;
+            };
+            let bytes = old.retained_bytes();
+            *excess = excess.saturating_sub(bytes);
+            self.history_bytes = self.history_bytes.saturating_sub(bytes);
+        }
+        if self.history.is_empty() {
+            self.history.shrink_to_fit();
+            self.next_evict = 0;
         }
     }
 
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
-        self.built.reuse();
+        self.used = true;
+        self.reuse();
+        self.built.layout = 0;
+        for old in &mut self.history {
+            old.layout = 0;
+        }
+        self.next_evict = 0;
     }
+
+    /// Selects a transient layout, restoring a recent cached build when one exists.
+    fn select_layout(&mut self, layout: u64) {
+        self.used = true;
+        if self.built.layout == layout {
+            self.built.prior = self.built.made;
+            self.built.made = false;
+            return;
+        }
+        if let Some(pos) = self.history.iter().position(|old| old.made && old.layout == layout) {
+            std::mem::swap(&mut self.built, &mut self.history[pos]);
+            self.built.prior = true;
+            self.built.made = false;
+            return;
+        }
+        if self.built.made && self.built.layout != 0 {
+            if self.history.len() < 4 {
+                self.history.push(std::mem::take(&mut self.built));
+            } else {
+                let victim = (self.next_evict as usize) & 3;
+                self.next_evict = self.next_evict.wrapping_add(1);
+                std::mem::swap(&mut self.built, &mut self.history[victim]);
+            }
+        }
+        self.built.prior = false;
+        self.built.made = false;
+    }
+}
+
+fn trim_history_budget(table_slots: &mut [Vec<SlotTable>; 2], total_history: usize, budget: usize) {
+    if total_history <= budget {
+        return;
+    }
+    let mut excess = total_history - budget;
+    for slot in table_slots.iter_mut().flatten() {
+        if excess == 0 {
+            break;
+        }
+        if slot.history_bytes > 0 {
+            slot.evict_history_to_fit(&mut excess);
+        }
+    }
+}
+
+fn release_table_slots(table_slots: &mut [Vec<SlotTable>; 2], budget: usize) {
+    let mut total_history = 0usize;
+    for slot in table_slots.iter_mut().flatten() {
+        if slot.used {
+            slot.reuse();
+        }
+        total_history = total_history.saturating_add(slot.history_bytes);
+    }
+    trim_history_budget(table_slots, total_history, budget);
+}
+
+fn forget_table_slots(table_slots: &mut [Vec<SlotTable>; 2], budget: usize) {
+    let mut total_history = 0usize;
+    for slot in table_slots.iter_mut().flatten() {
+        slot.forget();
+        total_history = total_history.saturating_add(slot.history_bytes);
+    }
+    trim_history_budget(table_slots, total_history, budget);
 }
 
 /// What an entry's word in a list is, for a walk again of the list
@@ -2218,7 +2335,7 @@ impl State {
         seen.clear();
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
-        table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        forget_table_slots(table_slots, SLOT_HISTORY_KEEP_BYTES);
         for (_, mut b) in persistent.drain() {
             b.reuse();
             if built_pool.len() < BUILT_POOL_MOST {
@@ -2456,9 +2573,8 @@ impl State {
         let at = &mut slots[s];
         at.used = true;
         if let Some(layout) = crate::tablefill::noted(handle) {
-            // (Whether the list of the fill before stands: a build from it.)
-            at.built.prior = at.built.made;
-            (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            at.select_layout(layout);
+            (at.table, at.described) = (handle, Described::Transient(layout));
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
@@ -7757,5 +7873,108 @@ mod slot_table_tests {
         slot.used = true;
         slot.reuse();
         assert!(slot.built.words.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod slot_table_history_tests {
+    use super::{SlotTable, release_table_slots};
+
+    #[test]
+    fn history_preserves_recent_layouts_and_evicts_round_robin() {
+        let mut slot = SlotTable::default();
+        for layout in 1..=5u64 {
+            slot.select_layout(layout);
+            assert!(!slot.built.prior);
+            slot.built.layout = layout;
+            slot.built.made = true;
+        }
+        assert_eq!(slot.history.len(), 4);
+
+        for layout in [1u64, 3, 2, 4, 5] {
+            slot.select_layout(layout);
+            assert!(slot.built.prior, "layout {layout} should be found in history");
+            assert_eq!(slot.built.layout, layout);
+            slot.built.made = true;
+        }
+
+        let evicted = slot.history[0].layout;
+        slot.select_layout(6);
+        assert!(!slot.built.prior);
+        slot.built.layout = 6;
+        slot.built.made = true;
+        assert!(!slot.history.iter().any(|old| old.layout == evicted));
+        let next_evicted = slot.history[1].layout;
+        slot.select_layout(evicted);
+        assert!(!slot.built.prior);
+        slot.built.layout = evicted;
+        slot.built.made = true;
+        assert!(!slot.history.iter().any(|old| old.layout == next_evicted));
+    }
+
+    #[test]
+    fn history_release_respects_total_budget_and_ignores_untouched_slots() {
+        let mut slots: [Vec<SlotTable>; 2] = [
+            (0..8).map(|_| SlotTable::default()).collect(),
+            (0..4).map(|_| SlotTable::default()).collect(),
+        ];
+        for (kind, group) in slots.iter_mut().enumerate() {
+            for (index, slot) in group.iter_mut().enumerate() {
+                let base = ((kind as u64) << 16) | ((index as u64) << 8);
+                for step in 1..=5u64 {
+                    let layout = base + step;
+                    slot.select_layout(layout);
+                    slot.built.layout = layout;
+                    slot.built.made = true;
+                    slot.built.words.reserve(512);
+                    slot.built.records.reserve(64);
+                    slot.built.entries.reserve(256);
+                }
+                assert_eq!(slot.history.len(), 4);
+                assert!(slot.used);
+            }
+        }
+        let budget = 32 << 10;
+        let before: usize = slots.iter().flatten()
+            .flat_map(|slot| slot.history.iter())
+            .map(|old| old.retained_bytes())
+            .sum();
+        assert!(before > budget);
+
+        release_table_slots(&mut slots, budget);
+
+        let after: usize = slots.iter().flatten()
+            .flat_map(|slot| slot.history.iter())
+            .map(|old| old.retained_bytes())
+            .sum();
+        let cached: usize = slots.iter().flatten().map(|slot| slot.history_bytes).sum();
+        assert_eq!(after, cached);
+        assert!(after <= budget);
+        assert!(slots.iter().flatten().all(|slot| !slot.used && !slot.built.made));
+        assert!(slots.iter().flatten().all(|slot| slot.history.iter().all(|old| !old.made)));
+    }
+
+    #[test]
+    fn forget_invalidates_all_cached_layouts() {
+        let mut slot = SlotTable::default();
+        for layout in 1..=5u64 {
+            slot.select_layout(layout);
+            slot.built.layout = layout;
+            slot.built.made = true;
+        }
+        slot.forget();
+        assert_eq!(slot.table, 0);
+        assert_eq!(slot.built.layout, 0);
+        for old in &slot.history {
+            assert_eq!(old.layout, 0);
+            assert!(!old.made);
+        }
+        for layout in 1..=5u64 {
+            slot.select_layout(layout);
+            assert!(!slot.built.prior);
+            slot.built.layout = layout;
+            slot.built.made = true;
+        }
     }
 }
