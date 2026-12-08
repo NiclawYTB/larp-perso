@@ -1,0 +1,102 @@
+MISE A JOUR 2026-12-08 ~21 h 45 : exp-qual4 + larpcity #2226 (copyback sans Vec temporaire) + #3951 (archives lues ~4x plus vite : un handle de fichier par worker). 399 tests OK. Traducteur inchange.
+Non repris (conflits avec la base larp-amd) : #3986 (tables de descripteurs hors du verrou), #2338, #2219.
+
+MISE A JOUR 2026-12-08 ~21 h 30 : branche exp-qual4 = exp-qual3 SANS larpcity #3569 (barrieres ciblees).
+Raison : lumieres qui clignotent surtout en debut de partie ; #3569 n'a pas ete validee avec la couche de debogage D3D12 et une barriere manquante se voit en corruption intermittente. Traducteur inchange : pas de retraduction.
+manual_mip_bias remis a -1 (-1.5 n'est pas une valeur acceptee : le jeu gardait son -1.5).
+
+MISE A JOUR 2026-12-08 ~21 h : branche exp-qual3 (outils\larp-merge).
+= exp-qual (4.6.1-max + #833 + #832 + #834 + #835 + #720 + larpcity #3785)
+  + larp-amd #833 d623704 (legacy_mul a une comparaison) et d8679c0 (correctif du plantage : plus de lectures sorties des blocs conditionnels des boucles ; confirme par le testeur RX 9070 XT)
+  + larp-amd #842 (sommes fp16 en Wave64), larpcity #3629 (DirectStorage : resultats zlib gardes), #3043 (moins d'appels COM par dessin indirect), #3700 (tas de textures plein refuse vite), #3569 (barrieres ciblees au lieu de globales).
+  Non repris : larpcity #3571 et #3568 (en conflit avec #832/#834), #855 fast-bcpack (crate externe, pas de gain de fps).
+Tests : 395 reussis, 0 echec, 30 ignores (dont 1 test de larpcity #3043 qui suppose aucune carte).
+bin\larp.exe = exp-qual3 ; bin\larp.exe.sans-833 = exp-qual2 (secours) ; bin\shader-replace = recompile (exp-qual3) ; bin\shader-replace.sans-833 = secours.
+Reglages : JOUER-qualite.cmd = 864x480 (0.45) ; JOUER-qualite-768.cmd = 768x432 ; manual_mip_bias -1.5 (valeur du jeu).
+Premier lancement : retraduction de tous les shaders (#833 change le traducteur).
+
+Commits par-dessus exp-max-461 :
+ac550e30 test(gpu/draw): ignore the no-host-device signature test (larp-amd makes the host device in tests)
+f979dad9 perf(gpu/barriers): replace global UAV and copy barriers with targeted per-resource barriers
+36ddf0c7 fix(gpu/texheap): a heap with no room refuses a texture without walking its free pieces
+fbee5bd5 perf(gpu/draw): eliminate redundant COM calls and clones in ExecuteIndirect and bind
+c7027da2 dstorage: the store's index holds at most 917,504 entries
+69b7f4b4 test(dstorage): the store's whole gate wants a zlib-only request
+074a7f0a dstorage: keep zlib-only results in the decoded-result store
+d0f94522 fix(shader): handle partial active masks in Wave64 fp16 sums
+5639c538 fix(shader/opt): do not speculatively hoist descriptor handles, cbuffer loads, or reads out of conditional loop
+acf533e7 perf(shader): single-compare exact legacy_mul and startup GPU probe for signed-zero FMin/FMax
+f085be0c fix(shader): replace water tile generator 5e7cd6d3557a6c35 with explicit LDS barriers and UINT UAVs
+7367a44f fix(shader): skip unwritten samples in water reflections
+26283514 test(dstorage): the staging test reads ZLIB (dstorage part of larp-amd pull request 835 review fix 0ccb90a5)
+cc1ad753 perf(hle/dstorage): fix HoL staging blocking with fairness bound and cap workers by installed RAM (#1549)
+37723571 perf(audio,formats,files): reuse scratch buffers and speed up XMA/DSP hot paths (#1585)
+c05616bc perf(formats): optimize 3D thick mip-chain tiling and cache block log2 (#1436)
+4b72cb8e Raise frame-path threads (LARP_RECORD_PRIORITY), frame-time log (RUST_FRAME_TIMES)
+5e138bf9 fix(gpu): address PR #834 review findings (heap drop order, zeroed residency priority, keep_compute guard, quer
+b9b411bf fix(gpu/mips): do not cap kept mip cache at 512 MiB on >=14 GiB cards
+7cf85238 Card memory: place 64-512 KiB zeroed buffers in GPU upload heaps
+c408afe8 Card memory: release undispatched compute pipelines, share query heaps, smaller heaps, VRAM tracer
+870935cc fix(gpu/heapfeed): update diagnostics model and follow.stated on write_mapped path
+1d78a2d7 fix(gpu): drop vramtrace dependency and wire heap_coalesce fields for standalone split
+5f99f7ea fix(gpu): make title root views volatile
+a7441bf8 fix(gpu): coalesce barriers before sanitizing their access masks
+861787f5 perf(gpu): the fed heap in card memory, whole geometry buffers, and fewer queue stalls
+c3d1bfc5 perf(shader): remove unused hoisted_set allocation in hoist_loops
+9a0e3013 fix(shader,gpu): address PR #787 review findings (f16 fallback, probe log, cache key, HLSL guards, fast_legacy_
+14d0bc12 shaders: the replacements re-translated for the shader changes
+73e5fead perf(shader): native half conversions, division-free normalized loads and AMD fast legacy multiply
+7a905e3b perf(rt): omit ray position counters from normal shaders
+acf1f9b5 perf(shader): shorten normalized loads, class tests and bounded addresses
+ef39c799 perf(shader): validate native half conversions on RDNA2
+d00c12a0 perf(shader): check branch implications without building a new graph
+4f8e06c4 perf(shader): reuse DXIL declarations and small integer constants
+d2b848e4 perf(shader): reuse shader analysis when looking up descriptors and widening branches
+0cd1f9c3 perf(shader): index branch nodes and reuse the result of earlier queries
+ccdb6cf3 perf(shader): store each branch table link with its node
+4579660d perf(shader): backport the shader branch tables from gamingwithhomie/larp
+
+===== notes precedentes =====
+MISE A JOUR 2026-12-08 19 h 30 : branche exp-qual2 = SANS la PR #833 (traduction des shaders).
+Raison : plantage carte (0x887A0005 puis 0x887A0006, "host command list did not reset") au 2e lancement, cache chaud, dans le menu.
+Meme signature que le rapport RX 9070 XT sur la PR #833 (la panne suit #833 ; #832, #834, #835 seules ne plantent pas).
+bin\larp.exe = exp-qual2 ; bin\larp.exe.avec-833 = l'ancienne ; bin\shader-replace = officiels 4.6.1 + 5e7cd6d3 (eau, larpcity #3785) ; bin\shader-replace.avec-833 = l'ancien.
+Tests : 379 reussis, 0 echec.
+
+larp-amd 4.6.1-qualite (branche exp-qual de outils\larp-merge), construit le 2026-12-08. Experimental.
+= 4.6.1-max (exp-max-461) + PR larp-amd #833 (shaders), #832 (tas alimente en GPU_UPLOAD, moins d'attentes), #834 (memoire video, sans f4771266), #835 (priorite des threads, formats, DirectStorage ; sans la dedup RUST_HEAP_DEDUP) + #720 (reflets de l'eau) + larpcity PR #3785 (generateur de tuiles de l'eau).
+Non repris : larpcity #3251 (inutile sur AMD : v_rcp materiel via #833), #3535 (autre base, opt-in).
+bin\shader-replace recompile depuis shaders\replace (copie officielle dans bin\shader-replace.officiel-4.6.1).
+Reglages : lod_scale 1 ; JOUER-qualite.cmd = LARP_UPSCALER_SCALE=0.4 (768x432) ; JOUER-qualite-fluide.cmd = ultra performance.
+Tests : 388 reussis, 0 echec, 28 ignores.
+
+Commits par-dessus exp-max-461 :
+f085be0c fix(shader): replace water tile generator 5e7cd6d3557a6c35 with explicit LDS barriers and UINT UAVs
+7367a44f fix(shader): skip unwritten samples in water reflections
+26283514 test(dstorage): the staging test reads ZLIB (dstorage part of larp-amd pull request 835 review fix 0ccb90a5)
+cc1ad753 perf(hle/dstorage): fix HoL staging blocking with fairness bound and cap workers by installed RAM (#1549)
+37723571 perf(audio,formats,files): reuse scratch buffers and speed up XMA/DSP hot paths (#1585)
+c05616bc perf(formats): optimize 3D thick mip-chain tiling and cache block log2 (#1436)
+4b72cb8e Raise frame-path threads (LARP_RECORD_PRIORITY), frame-time log (RUST_FRAME_TIMES)
+5e138bf9 fix(gpu): address PR #834 review findings (heap drop order, zeroed residency priority, keep_compute guard, query spare cap, texheap trace lock)
+b9b411bf fix(gpu/mips): do not cap kept mip cache at 512 MiB on >=14 GiB cards
+7cf85238 Card memory: place 64-512 KiB zeroed buffers in GPU upload heaps
+c408afe8 Card memory: release undispatched compute pipelines, share query heaps, smaller heaps, VRAM tracer
+870935cc fix(gpu/heapfeed): update diagnostics model and follow.stated on write_mapped path
+1d78a2d7 fix(gpu): drop vramtrace dependency and wire heap_coalesce fields for standalone split
+5f99f7ea fix(gpu): make title root views volatile
+a7441bf8 fix(gpu): coalesce barriers before sanitizing their access masks
+861787f5 perf(gpu): the fed heap in card memory, whole geometry buffers, and fewer queue stalls
+c3d1bfc5 perf(shader): remove unused hoisted_set allocation in hoist_loops
+9a0e3013 fix(shader,gpu): address PR #787 review findings (f16 fallback, probe log, cache key, HLSL guards, fast_legacy_mul opt-in)
+14d0bc12 shaders: the replacements re-translated for the shader changes
+73e5fead perf(shader): native half conversions, division-free normalized loads and AMD fast legacy multiply
+7a905e3b perf(rt): omit ray position counters from normal shaders
+acf1f9b5 perf(shader): shorten normalized loads, class tests and bounded addresses
+ef39c799 perf(shader): validate native half conversions on RDNA2
+d00c12a0 perf(shader): check branch implications without building a new graph
+4f8e06c4 perf(shader): reuse DXIL declarations and small integer constants
+d2b848e4 perf(shader): reuse shader analysis when looking up descriptors and widening branches
+0cd1f9c3 perf(shader): index branch nodes and reuse the result of earlier queries
+ccdb6cf3 perf(shader): store each branch table link with its node
+4579660d perf(shader): backport the shader branch tables from gamingwithhomie/larp
