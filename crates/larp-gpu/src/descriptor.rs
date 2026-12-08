@@ -1592,14 +1592,63 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// Packs eight coherent descriptor words into their original 32-byte layout.
+#[inline]
+fn pack_record_words(words: [u32; 8]) -> [u64; 4] {
+    [
+        u64::from(words[0]) | (u64::from(words[1]) << 32),
+        u64::from(words[2]) | (u64::from(words[3]) << 32),
+        u64::from(words[4]) | (u64::from(words[5]) << 32),
+        u64::from(words[6]) | (u64::from(words[7]) << 32),
+    ]
+}
+
+/// Reads one whole record through the stripe sequence counter, then packs
+/// it for reuse by the caller. The eight words always come from one write.
+#[inline]
+pub(crate) fn read_raw_record(handle: u64) -> [u64; 4] {
+    pack_record_words(read_record::<8>(handle))
+}
+
+/// Decodes a staged record from one previously read 32-byte snapshot.
+#[inline]
+pub(crate) fn staged_record_from_raw(raw: [u64; 4]) -> Option<Record> {
+    let tag = raw[0] as u32;
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    if tag != VIEW_TAG || generation >> KIND_SHIFT == CONSTANT {
+        return None;
+    }
+    Some(Record {
+        i,
+        generation,
+        carried: [
+            (raw[1] >> 32) as u32,
+            raw[2] as u32,
+            (raw[2] >> 32) as u32,
+            raw[3] as u32,
+            (raw[3] >> 32) as u32,
+        ],
+    })
+}
+
+/// Decodes the view named by one previously read 32-byte snapshot.
+#[inline]
+pub(crate) fn view_from_raw(raw: [u64; 4]) -> Option<View> {
+    let tag = raw[0] as u32;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    view_at(i, generation)
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
-    // (The handle is a view's descriptor slot the title passes back, 32
-    // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    staged_record_from_raw(read_raw_record(handle))
 }
 
 /// A description of `N` words, if the title passes one.
@@ -2032,5 +2081,50 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+}
+
+
+#[cfg(test)]
+mod raw_record_tests {
+    use super::{pack_record_words, staged_record_from_raw, VIEW_TAG};
+
+    #[test]
+    fn packed_record_and_staged_decode_keep_all_words_in_order() {
+        let words = [
+            VIEW_TAG,
+            17,
+            23,
+            29,
+            31,
+            37,
+            41,
+            43,
+        ];
+        let raw = pack_record_words(words);
+        assert_eq!(
+            raw,
+            [
+                u64::from(VIEW_TAG) | (17u64 << 32),
+                23u64 | (29u64 << 32),
+                31u64 | (37u64 << 32),
+                41u64 | (43u64 << 32),
+            ]
+        );
+        let record = staged_record_from_raw(raw).expect("the sample is a staged view record");
+        assert_eq!(record.i, 17);
+        assert_eq!(record.generation, 23);
+        assert_eq!(record.carried, [29, 31, 37, 41, 43]);
+    }
+
+    #[test]
+    fn staged_decode_rejects_non_views_and_constant_views() {
+        let not_a_view = pack_record_words([0, 17, 23, 29, 31, 37, 41, 43]);
+        assert!(staged_record_from_raw(not_a_view).is_none());
+
+        // The kind bits mark a constant-buffer view, which is not staged.
+        let constant = super::CONSTANT << super::KIND_SHIFT;
+        let constant_view = pack_record_words([VIEW_TAG, 17, constant, 29, 31, 37, 41, 43]);
+        assert!(staged_record_from_raw(constant_view).is_none());
     }
 }
