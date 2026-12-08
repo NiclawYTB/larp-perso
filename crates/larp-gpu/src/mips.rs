@@ -536,6 +536,16 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 static HAS_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The queue's lock, for a writer that appends ops under it (with what
+/// must go with them, as [`exchange`] does), with [`HAS_OPS`] already set:
+/// [`take`] that finds it clear comes before the append, and one that
+/// finds it set waits on the lock and takes the ops.
+fn ops_to_append() -> std::sync::MutexGuard<'static, Vec<Op>> {
+    let g = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+    g
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
     let mut g = OPS.lock().unwrap_or_else(|e| e.into_inner());
     let before = g.len();
@@ -1545,7 +1555,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queued = ops_to_append();
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
 }
@@ -1990,7 +2000,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queued = ops_to_append();
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
         }
@@ -2762,5 +2772,22 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod ops_flag_tests {
+    use std::sync::atomic::Ordering::Acquire;
+
+    /// A writer that appends under [`super::ops_to_append`] (an exchange, a
+    /// loaded handle's first entry) raises the flag `take` checks without
+    /// the lock, even after a drain cleared it: its ops are not left behind.
+    #[test]
+    fn an_appending_writer_raises_the_flag_after_a_drain() {
+        drop(super::take());
+        drop(super::ops_to_append());
+        assert!(super::HAS_OPS.load(Acquire));
+        // Nothing was appended: the next drain takes the lock and finds none.
+        assert!(super::take().is_empty());
     }
 }
