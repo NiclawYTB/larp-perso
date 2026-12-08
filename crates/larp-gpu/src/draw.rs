@@ -7779,6 +7779,21 @@ mod host_input_views_tests {
 mod span_ends_tests {
     use super::*;
 
+    /// The borrowed and the owned answer to one ask are the same copy, and
+    /// asking again keeps one slot for it ([`Memo::find_ref`],
+    /// [`Memo::find`]). With a host device the ask finds or makes a copy;
+    /// without one it finds none and keeps no slot: both hold either way.
+    #[test]
+    fn memo_borrowed_and_owned_answers_agree() {
+        let mut memo = Memo::default();
+        let at = 0x7ff0_0000_0000;
+        let owned = memo.find(at, 64, Asker::Index);
+        let borrowed = memo.find_ref(at, 64, Asker::Vertex).cloned();
+        assert_eq!(owned.as_ref().map(std::sync::Arc::as_ptr), borrowed.as_ref().map(std::sync::Arc::as_ptr));
+        assert_eq!(memo.filled, usize::from(owned.is_some()));
+        assert_eq!(memo.slots.iter().filter(|s| s.is_some()).count(), memo.filled);
+    }
+
     /// Two views naming the same begin and end: removing one leaves both
     /// cached ends where they were; removing the last takes the span away.
     #[test]
