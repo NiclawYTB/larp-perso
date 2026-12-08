@@ -91,6 +91,9 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Number of dynamic slots that currently hold a resource in `kept`.
+    /// Updated under the corresponding slot mutex.
+    dynamic_kept: std::sync::atomic::AtomicUsize,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -551,6 +554,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            dynamic_kept: std::sync::atomic::AtomicUsize::new(0),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1474,10 +1478,19 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        });
+        let old = release_dynamic_slots(
+            &self.next,
+            &self.kept,
+            &self.dynamic_kept,
+            self.dynamic_base,
+            self.dynamic,
+            at,
+            n,
+            |given| {
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            },
+        );
         for old in old {
             crate::host::retire(old);
         }
@@ -1561,13 +1574,10 @@ impl HostHeap {
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
-        if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+        if let Some(old) = keep_slot(&self.kept, &self.dynamic_kept, self.dynamic_base, index, resource) {
             // A running submission may still read the old resource through
             // this slot.
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+            crate::host::retire(old);
         }
     }
 
@@ -1580,17 +1590,15 @@ impl HostHeap {
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
-        if let Some(slot) = self.kept.get(index as usize) {
-            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
-                return;
-            }
-            let old = kept.replace(resource.clone());
-            drop(kept);
-            // As in `keep`.
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
+        if let Some(old) = keep_shown_slot(
+            &self.kept,
+            &self.dynamic_kept,
+            self.dynamic_base,
+            index,
+            resource,
+            |k, r| k.as_raw() == r.as_raw(),
+        ) {
+            crate::host::retire(old);
         }
     }
 
@@ -4032,6 +4040,78 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// held: once they read free, another taker may get them and keep its own
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
+fn keep_slot<T>(
+    kept: &[Mutex<Option<T>>],
+    dynamic_kept: &std::sync::atomic::AtomicUsize,
+    dynamic_base: u32,
+    index: u32,
+    resource: Option<T>,
+) -> Option<T> {
+    let slot = kept.get(index as usize)?;
+    let has_new = resource.is_some();
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let old = std::mem::replace(&mut *guard, resource);
+    if index >= dynamic_base {
+        match (old.is_some(), has_new) {
+            (false, true) => {
+                dynamic_kept.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            (true, false) => {
+                dynamic_kept.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            _ => {}
+        }
+    }
+    drop(guard);
+    old
+}
+
+fn keep_shown_slot<T: Clone>(
+    kept: &[Mutex<Option<T>>],
+    dynamic_kept: &std::sync::atomic::AtomicUsize,
+    dynamic_base: u32,
+    index: u32,
+    resource: &T,
+    same: impl Fn(&T, &T) -> bool,
+) -> Option<T> {
+    let slot = kept.get(index as usize)?;
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|k| same(k, resource)) {
+        return None;
+    }
+    let old = guard.replace(resource.clone());
+    if index >= dynamic_base && old.is_none() {
+        dynamic_kept.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    drop(guard);
+    old
+}
+
+fn release_dynamic_slots<T>(
+    next: &Mutex<(u32, Vec<bool>)>,
+    kept: &[Mutex<Option<T>>],
+    dynamic_kept: &std::sync::atomic::AtomicUsize,
+    dynamic_base: u32,
+    dynamic: u32,
+    at: u32,
+    n: u32,
+    given: impl FnOnce(u32),
+) -> Vec<T> {
+    let kept_slice = if dynamic_kept.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        kept
+    } else {
+        &[]
+    };
+    let old = give_back(next, kept_slice, dynamic_base, dynamic, at, n, given);
+    if !old.is_empty() {
+        dynamic_kept.fetch_sub(old.len(), std::sync::atomic::Ordering::AcqRel);
+    }
+    old
+}
+
+/// Marks the dynamic slots `at..at + n` (from `base` on in `kept`) free
+/// and returns what they kept, for the caller to retire; `given` is told,
+/// under `next`'s lock, how many of them were taken.
 fn give_back<T>(
     next: &Mutex<(u32, Vec<bool>)>,
     kept: &[Mutex<Option<T>>],
@@ -4620,5 +4700,78 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod empty_dynamic_kept_tests {
+    use super::give_back;
+    use std::sync::Mutex;
+
+    /// With no dynamic slot ever holding a host resource, an empty kept slice
+    /// must still return the taken indices to the free list.
+    #[test]
+    fn release_skips_resource_locks_but_returns_taken_slots() {
+        let next = Mutex::new((0, vec![false, true, true, false]));
+        let mut given = 0;
+        let old = give_back::<u32>(&next, &[], 10, 4, 1, 2, |n| given = n);
+
+        assert!(old.is_empty());
+        assert_eq!(given, 2);
+        assert_eq!(next.lock().unwrap().1, [false, false, false, false]);
+    }
+}
+
+
+#[cfg(test)]
+mod dynamic_kept_counter_tests {
+    use super::{keep_shown_slot, keep_slot, release_dynamic_slots};
+    use std::sync::{Mutex, atomic::{AtomicUsize, Ordering}};
+
+    #[test]
+    fn dynamic_kept_counter_tracks_slot_transitions_and_reengages_fast_path() {
+        let dynamic_kept = AtomicUsize::new(0);
+        let next = Mutex::new((0u32, vec![true, true, true, true]));
+        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|_| Mutex::new(None)).collect();
+
+        // Static slots do not affect the dynamic count.
+        assert_eq!(keep_slot(&kept, &dynamic_kept, 2, 0, Some(10)), None);
+        assert_eq!(keep_shown_slot(&kept, &dynamic_kept, 2, 1, &20, |a, b| a == b), None);
+        assert_eq!(dynamic_kept.load(Ordering::Acquire), 0);
+
+        // A zero count selects the empty-slice fast path.
+        let mut count = 0;
+        let old = release_dynamic_slots(&next, &kept, &dynamic_kept, 2, 4, 0, 1, |g| count = g);
+        assert_eq!((count, old), (1, vec![]));
+        assert_eq!(next.lock().unwrap().1[0], false);
+
+        // None -> Some increments the count.
+        assert_eq!(keep_shown_slot(&kept, &dynamic_kept, 2, 3, &42, |a, b| a == b), None);
+        assert_eq!(dynamic_kept.load(Ordering::Acquire), 1);
+        // Keeping the same resource does not change it.
+        assert_eq!(keep_shown_slot(&kept, &dynamic_kept, 2, 3, &42, |a, b| a == b), None);
+        assert_eq!(dynamic_kept.load(Ordering::Acquire), 1);
+        // Replacing a resource leaves the live-slot count unchanged.
+        assert_eq!(keep_shown_slot(&kept, &dynamic_kept, 2, 3, &99, |a, b| a == b), Some(42));
+        assert_eq!(dynamic_kept.load(Ordering::Acquire), 1);
+
+        // Adding and clearing another slot increments then decrements.
+        assert_eq!(keep_slot(&kept, &dynamic_kept, 2, 4, Some(77)), None);
+        assert_eq!(dynamic_kept.load(Ordering::Acquire), 2);
+        assert_eq!(keep_slot(&kept, &dynamic_kept, 2, 4, None), Some(77));
+        assert_eq!(dynamic_kept.load(Ordering::Acquire), 1);
+
+        // Giving back slot 3 removes its resource and returns the count to zero.
+        let old = release_dynamic_slots(&next, &kept, &dynamic_kept, 2, 4, 1, 1, |g| count = g);
+        assert_eq!((count, old), (1, vec![99]));
+        assert_eq!(*kept[3].lock().unwrap(), None);
+        assert_eq!(dynamic_kept.load(Ordering::Acquire), 0);
+
+        // The empty-slice fast path is available again once all dynamic
+        // slots are empty.
+        let old = release_dynamic_slots(&next, &kept, &dynamic_kept, 2, 4, 2, 2, |g| count = g);
+        assert_eq!((count, old), (2, vec![]));
+        assert_eq!(dynamic_kept.load(Ordering::Acquire), 0);
     }
 }
