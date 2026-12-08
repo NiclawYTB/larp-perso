@@ -2021,8 +2021,9 @@ impl Sent {
         range
     }
 
-    /// Sets the constants `values`, the whole of root parameter `param`,
-    /// unless the list has them there.
+    /// Sets the constants `values` of root parameter `param`: the words that
+    /// changed since the list last had them (all of them after a reset or
+    /// when it had other contents there), none if it has them all.
     ///
     /// # Safety
     /// An open list with the root signature of `param` set; `values` covers
