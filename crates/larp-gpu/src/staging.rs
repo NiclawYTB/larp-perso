@@ -31,6 +31,7 @@ use crate::host::host;
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
+pub(crate) const ARENA_BYTES: usize = ARENA as usize;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
