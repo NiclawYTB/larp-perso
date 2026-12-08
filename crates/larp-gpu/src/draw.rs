@@ -426,6 +426,9 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// Pipelines already kept for the current host-list recording.
+    kept_pipelines_list: u64,
+    kept_pipelines: crate::host::FastSet<usize>,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -2139,6 +2142,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            kept_pipelines_list,
+            kept_pipelines,
             host_roots,
             sent: _,
             host_heaps,
@@ -2199,6 +2204,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *kept_pipelines_list = 0;
+        kept_pipelines.reuse();
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -3131,13 +3138,21 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso_raw = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep_pair(&p.pso, &p.root);
+            self.host_pipeline = pso_raw;
+            let list_id = list.id();
+            if self.kept_pipelines_list != list_id {
+                self.kept_pipelines_list = list_id;
+                self.kept_pipelines.clear();
+            }
+            if self.kept_pipelines.insert(pso_raw) {
+                list.used_pipeline(&p.name);
+                // The title may release the pipeline before it submits the list.
+                list.keep_pair(&p.pso, &p.root);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -7711,5 +7726,35 @@ mod tests {
     fn with_host_signature_returns_none_without_host_device() {
         assert!(!has_host_signature(0, 16));
         assert!(with_host_signature(0, 16, |_| ()).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod kept_pipeline_dedup_tests {
+    use crate::host::FastSet;
+
+    fn first_keep(list_id: u64, pso: usize, current_list: &mut u64, kept: &mut FastSet<usize>) -> bool {
+        if *current_list != list_id {
+            *current_list = list_id;
+            kept.clear();
+        }
+        kept.insert(pso)
+    }
+
+    #[test]
+    fn keeps_each_pipeline_once_until_the_list_resets() {
+        let mut list_id = 0;
+        let mut kept = FastSet::default();
+
+        assert!(first_keep(10, 0x100, &mut list_id, &mut kept));
+        assert!(first_keep(10, 0x200, &mut list_id, &mut kept));
+        assert!(!first_keep(10, 0x100, &mut list_id, &mut kept));
+        assert!(!first_keep(10, 0x200, &mut list_id, &mut kept));
+
+        // A new host-list ID represents a reset: even the same PSO must be
+        // kept again because the old command-list recording has been cleared.
+        assert!(first_keep(11, 0x100, &mut list_id, &mut kept));
+        assert_eq!(kept.len(), 1);
     }
 }
