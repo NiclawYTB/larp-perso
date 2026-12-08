@@ -1120,10 +1120,8 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    insert_retirement(&mut retired, (started, Retired(Box::new(object))), |entry: &(u64, Retired)| entry.0);
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
@@ -1136,6 +1134,26 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
+/// Inserts an item by its submission stamp. A retirement may arrive after
+/// another thread has already queued a later submission, so insertion order
+/// alone is not sufficient to make the queue sortable.
+fn insert_retirement<T>(entries: &mut Vec<T>, entry: T, stamp: impl Fn(&T) -> u64) {
+    let at = stamp(&entry);
+    let index = entries.partition_point(|old| stamp(old) <= at);
+    entries.insert(index, entry);
+}
+
+/// Removes only the sorted prefix whose submissions have finished. The
+/// returned objects are dropped after the retirement mutex is released.
+fn take_retired_through<T>(
+    entries: &mut Vec<T>,
+    finished: u64,
+    stamp: impl Fn(&T) -> u64,
+) -> Vec<T> {
+    let end = entries.partition_point(|entry| stamp(entry) <= finished);
+    entries.drain(..end).collect()
+}
+
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
@@ -1144,10 +1162,8 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED_RELEASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, bytes, Box::new(object)));
+    let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+    insert_retirement(&mut retired, (started, bytes, Box::new(object)), |entry: &ReleaseEntry| entry.0);
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -1186,27 +1202,12 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            Vec::new()
-        } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            done
-        }
+        take_retired_through(&mut retired, finished, |entry: &(u64, Retired)| entry.0)
     };
     drop(done);
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
-        }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
-        done
+        take_retired_through(&mut retired, finished, |entry: &ReleaseEntry| entry.0)
     };
     if release_done.is_empty() {
         return;
@@ -15217,5 +15218,41 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod retirement_queue_tests {
+    use super::{insert_retirement, take_retired_through};
+
+    /// Several title threads can read different STARTED values and acquire the
+    /// queue mutex in another order. Retirements must still stay sorted so
+    /// bury can take a completed prefix without scanning the whole queue.
+    #[test]
+    fn out_of_order_and_duplicate_stamps_drain_as_a_sorted_prefix() {
+        let mut entries = Vec::new();
+        insert_retirement(&mut entries, (7, 'a'), |entry| entry.0);
+        insert_retirement(&mut entries, (3, 'b'), |entry| entry.0);
+        insert_retirement(&mut entries, (7, 'c'), |entry| entry.0);
+        insert_retirement(&mut entries, (5, 'e'), |entry| entry.0);
+        insert_retirement(&mut entries, (3, 'f'), |entry| entry.0);
+        insert_retirement(&mut entries, (7, 'd'), |entry| entry.0);
+
+        assert_eq!(
+            entries,
+            [(3, 'b'), (3, 'f'), (5, 'e'), (7, 'a'), (7, 'c'), (7, 'd')]
+        );
+        assert_eq!(
+            take_retired_through(&mut entries, 3, |entry| entry.0),
+            [(3, 'b'), (3, 'f')]
+        );
+        assert_eq!(entries, [(5, 'e'), (7, 'a'), (7, 'c'), (7, 'd')]);
+        assert!(take_retired_through(&mut entries, 4, |entry| entry.0).is_empty());
+        assert_eq!(
+            take_retired_through(&mut entries, u64::MAX, |entry| entry.0),
+            [(5, 'e'), (7, 'a'), (7, 'c'), (7, 'd')]
+        );
+        assert!(entries.is_empty());
     }
 }
