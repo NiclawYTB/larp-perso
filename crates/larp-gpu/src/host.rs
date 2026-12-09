@@ -140,6 +140,16 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// Finds a mip texture already encountered during this submission.
+/// The index is keyed by the Arc allocation, which stays alive in `seen`.
+#[inline]
+fn hosted_mip_index<K>(
+    indices: &std::collections::HashMap<usize, usize>,
+    hosted: &std::sync::Arc<K>,
+) -> Option<usize> {
+    indices.get(&(std::sync::Arc::as_ptr(hosted) as usize)).copied()
+}
+
 /// A list of ours sent ahead of a submission, open, and the lease of the
 /// allocator it records from (`crate::allocators`).
 type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
@@ -7504,14 +7514,20 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        fn find(
+            seen: &mut Vec<Seen>,
+            indices: &mut std::collections::HashMap<usize, usize>,
+            hosted: &std::sync::Arc<Hosted>,
+        ) -> Option<usize> {
+            if let Some(i) = hosted_mip_index(indices, hosted) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            indices.insert(std::sync::Arc::as_ptr(hosted) as usize, i);
+            Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -7525,6 +7541,8 @@ impl Host {
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut seen_indices: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
@@ -7537,7 +7555,7 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut seen_indices, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -7557,7 +7575,10 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (
+                                find(&mut seen, &mut seen_indices, from),
+                                find(&mut seen, &mut seen_indices, into),
+                            ) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
@@ -7580,7 +7601,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut seen_indices, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -15217,5 +15238,25 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod hosted_mip_index_tests {
+    use super::hosted_mip_index;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn lookup_uses_arc_allocation_identity() {
+        let first = Arc::new(());
+        let same_allocation = Arc::clone(&first);
+        let different_allocation = Arc::new(());
+        let mut indices = HashMap::new();
+        indices.insert(Arc::as_ptr(&first) as usize, 4);
+
+        assert_eq!(hosted_mip_index(&indices, &same_allocation), Some(4));
+        assert_eq!(hosted_mip_index(&indices, &different_allocation), None);
     }
 }
