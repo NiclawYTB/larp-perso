@@ -1676,6 +1676,10 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
+    for shadow in &gone {
+        LET_GO[0].fetch_add(1, Ordering::Relaxed);
+        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+    }
     for_each_byte_batch(
         gone,
         IDLE_SHADOW_BATCH_BYTES,
