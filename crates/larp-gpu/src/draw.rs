@@ -499,6 +499,60 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Host IA views last emitted on this command list. Kept separately from
+    /// title-side keys because stage/frame invalidation can require resolving
+    /// the same host views again without requiring another D3D12 bind.
+    host_input: HostInputViews,
+}
+
+/// The IA vertex/index views last emitted on the host command list.
+#[derive(Clone, Copy)]
+struct HostInputViews {
+    vertex: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    vertex_count: u8,
+    index: Option<D3D12_INDEX_BUFFER_VIEW>,
+}
+
+impl Default for HostInputViews {
+    fn default() -> Self {
+        Self {
+            vertex: [D3D12_VERTEX_BUFFER_VIEW::default(); 32],
+            vertex_count: 0,
+            index: None,
+        }
+    }
+}
+
+impl HostInputViews {
+    fn clear(&mut self) {
+        self.vertex_count = 0;
+        self.index = None;
+    }
+}
+
+#[inline]
+fn vertex_views_match(
+    bound: &[D3D12_VERTEX_BUFFER_VIEW],
+    bound_count: u8,
+    next: &[D3D12_VERTEX_BUFFER_VIEW],
+) -> bool {
+    if next.len() > usize::from(bound_count) || next.len() > bound.len() {
+        return false;
+    }
+    bound[..next.len()].iter().zip(next).all(|(a, b)| {
+        a.BufferLocation == b.BufferLocation
+            && a.SizeInBytes == b.SizeInBytes
+            && a.StrideInBytes == b.StrideInBytes
+    })
+}
+
+#[inline]
+fn index_view_match(bound: Option<D3D12_INDEX_BUFFER_VIEW>, next: D3D12_INDEX_BUFFER_VIEW) -> bool {
+    bound.is_some_and(|a| {
+        a.BufferLocation == next.BufferLocation
+            && a.SizeInBytes == next.SizeInBytes
+            && a.Format == next.Format
+    })
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -830,6 +884,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
+        self.host_input.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
@@ -2162,6 +2217,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            host_input,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2230,6 +2286,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        host_input.clear();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2711,6 +2768,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.host_input.clear();
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -2979,11 +3037,20 @@ impl State {
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
+            // A shorter prefix leaves higher IA slots unchanged in D3D12.
+            // Re-emitting an identical prefix is redundant even when the
+            // title-side input key was invalidated by a stage/frame change.
+            let emit_vb = count > 0
+                && !vertex_views_match(
+                    &self.host_input.vertex,
+                    self.host_input.vertex_count,
+                    &views[..count],
+                );
+            if emit_vb {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe { l.IASetVertexBuffers(0, Some(&views[..count])); }
+                self.host_input.vertex[..count].copy_from_slice(&views[..count]);
+                self.host_input.vertex_count = count as u8;
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -3002,8 +3069,11 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if !index_view_match(self.host_input.index, view) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+                self.host_input.index = Some(view);
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -6270,6 +6340,7 @@ impl State {
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.host_input.vertex_count = 0;
         }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
@@ -7712,5 +7783,53 @@ mod tests {
     fn with_host_signature_returns_none_without_host_device() {
         assert!(!has_host_signature(0, 16));
         assert!(with_host_signature(0, 16, |_| ()).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod host_input_views_tests {
+    use super::{HostInputViews, index_view_match, vertex_views_match};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
+
+    #[test]
+    fn vertex_views_match_checks_prefix_and_all_fields() {
+        let mut bound = HostInputViews::default();
+        let v0 = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x1000, SizeInBytes: 256, StrideInBytes: 16 };
+        let v1 = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x2000, SizeInBytes: 512, StrideInBytes: 32 };
+        assert!(!vertex_views_match(&bound.vertex, bound.vertex_count, &[v0]));
+
+        bound.vertex[0] = v0;
+        bound.vertex[1] = v1;
+        bound.vertex_count = 2;
+        assert!(vertex_views_match(&bound.vertex, bound.vertex_count, &[v0, v1]));
+        assert!(vertex_views_match(&bound.vertex, bound.vertex_count, &[v0]));
+
+        let moved = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x3000, ..v1 };
+        let changed_stride = D3D12_VERTEX_BUFFER_VIEW { StrideInBytes: 20, ..v0 };
+        let changed_size = D3D12_VERTEX_BUFFER_VIEW { SizeInBytes: 128, ..v0 };
+        assert!(!vertex_views_match(&bound.vertex, bound.vertex_count, &[v0, moved]));
+        assert!(!vertex_views_match(&bound.vertex, bound.vertex_count, &[changed_stride]));
+        assert!(!vertex_views_match(&bound.vertex, bound.vertex_count, &[changed_size]));
+        assert!(!vertex_views_match(&bound.vertex, bound.vertex_count, &[v0, v1, v0]));
+    }
+
+    #[test]
+    fn index_view_match_checks_address_size_and_format() {
+        let a = D3D12_INDEX_BUFFER_VIEW { BufferLocation: 0x4000, SizeInBytes: 128, Format: DXGI_FORMAT_R16_UINT };
+        let other_format = D3D12_INDEX_BUFFER_VIEW { Format: DXGI_FORMAT_R32_UINT, ..a };
+        let other_address = D3D12_INDEX_BUFFER_VIEW { BufferLocation: 0x5000, ..a };
+        let other_size = D3D12_INDEX_BUFFER_VIEW { SizeInBytes: 64, ..a };
+        assert!(!index_view_match(None, a));
+        assert!(index_view_match(Some(a), a));
+        assert!(!index_view_match(Some(a), other_format));
+        assert!(!index_view_match(Some(a), other_address));
+        assert!(!index_view_match(Some(a), other_size));
+
+        let mut cached = HostInputViews::default();
+        cached.index = Some(a);
+        cached.clear();
+        assert!(!index_view_match(cached.index, a));
     }
 }
