@@ -1577,10 +1577,75 @@ pub(crate) fn window_use() -> [u64; 7] {
 ///   it through a slot made earlier;
 /// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
 ///
+const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Groups release-only objects into bounded batches without changing their
+/// order. An individual object larger than the limit is kept in its own batch.
+fn for_each_byte_batch<T>(
+    items: impl IntoIterator<Item = T>,
+    limit: usize,
+    size_of: impl Fn(&T) -> usize,
+    mut send: impl FnMut(usize, Vec<T>),
+) {
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    for item in items {
+        let item_bytes = size_of(&item);
+        if !batch.is_empty() && bytes.saturating_add(item_bytes) > limit {
+            send(bytes, std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(item_bytes);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        send(bytes, batch);
+    }
+}
+
+#[cfg(test)]
+mod idle_shadow_batch_tests {
+    use super::for_each_byte_batch;
+
+    #[test]
+    fn batches_preserve_order_and_respect_byte_limit() {
+        let mut batches = Vec::new();
+        for_each_byte_batch([4usize, 5, 3, 8, 2], 10, |n| *n, |bytes, items| {
+            batches.push((bytes, items));
+        });
+        assert_eq!(batches, vec![(9, vec![4, 5]), (3, vec![3]), (10, vec![8, 2])]);
+    }
+
+    #[test]
+    fn oversized_item_is_kept_alone() {
+        let mut batches = Vec::new();
+        for_each_byte_batch([3usize, 20, 2], 10, |n| *n, |bytes, items| {
+            batches.push((bytes, items));
+        });
+        assert_eq!(batches, vec![(3, vec![3]), (20, vec![20]), (2, vec![2])]);
+    }
+
+    #[test]
+    fn empty_input_sends_nothing() {
+        let mut sends = 0;
+        for_each_byte_batch(std::iter::empty::<usize>(), 10, |n| *n, |_, _| sends += 1);
+        assert_eq!(sends, 0);
+    }
+}
+
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+
+    // Avoid holding LOOSE while asking Windows for the physical-memory
+    // figure. The first check preserves the cheap empty-map return; the
+    // second check handles a concurrent removal or insertion.
+    if LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1588,7 +1653,6 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         // Not taken from upstream 8265eab: letting a window in the card's memory go after 2 s
         // when the card is at its target. An RX 6800 XT on 4.5 faulted in a freed heap of placed
         // buffers right after loading a save (larp-amd issue 236); 4.5.1 waits as 4.4 did.
@@ -1612,13 +1676,16 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
-    for shadow in gone {
+    for shadow in &gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
     }
+    for_each_byte_batch(
+        gone,
+        IDLE_SHADOW_BATCH_BYTES,
+        |shadow| shadow.len as usize,
+        crate::host::retire_release,
+    );
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
