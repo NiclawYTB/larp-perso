@@ -49,6 +49,47 @@ impl Views {
 
 /// The other addresses (block starts) whose views show the same section
 /// bytes as the block at `block` (a block start), if a view holds it.
+/// For each 64 KiB block of `[at, at + len)`, call `each` with its
+/// other mapped addresses, unless it has `fewer_than` or more aliases.
+/// Consecutive blocks in the same view reuse one address-tree lookup.
+pub(crate) fn aliases_of_range(
+    at: usize,
+    len: usize,
+    fewer_than: usize,
+    mut each: impl FnMut(usize),
+) {
+    if len == 0 {
+        return;
+    }
+    let v = views();
+    let first = at / ALIAS_BLOCK;
+    let end = at.saturating_add(len).div_ceil(ALIAS_BLOCK);
+    // The view the last block lay in: its base and (bytes, section, offset).
+    let mut view: Option<(usize, (usize, usize, u64))> = None;
+    for block in (first..end).map(|b| b * ALIAS_BLOCK) {
+        if !view.is_some_and(|(base, w)| base <= block && base + w.0 > block) {
+            view = v
+                .views
+                .range(..=block)
+                .next_back()
+                .filter(|(b, w)| **b + w.0 > block)
+                .map(|(&b, &w)| (b, w));
+        }
+        let Some((base, (_, section, offset))) = view else {
+            continue;
+        };
+        let Some(set) = v.by_bytes.get(&(section, offset + (block - base) as u64)) else {
+            continue;
+        };
+        if set.len() - usize::from(set.contains(&block)) < fewer_than {
+            set.iter()
+                .copied()
+                .filter(|&a| a != block)
+                .for_each(&mut each);
+        }
+    }
+}
+
 pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
     let v = views();
     let Some((&base, &(_, section, offset))) = v.views.range(..=block).next_back().filter(|(b, w)| **b + w.0 > block)
