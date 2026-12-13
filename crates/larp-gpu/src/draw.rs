@@ -7674,76 +7674,6 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
     }
-
-    /// What a mesh draw paid before `dispatch_mesh` took the list as
-    /// `list7`: a QueryInterface for ID3D12GraphicsCommandList6 and its
-    /// Release, against the borrow it takes now. Needs a D3D12 device.
-    /// `cargo test --release -p larp-gpu --lib benchmark_mesh_list_cast -- --ignored --nocapture`
-    #[test]
-    #[ignore = "benchmark: needs a D3D12 device"]
-    fn benchmark_mesh_list_cast_against_list7() {
-        use std::hint::black_box;
-        use std::time::Instant;
-        let Some(host) = crate::host::host() else {
-            println!("no host device: nothing measured");
-            return;
-        };
-        let list = host.new_list().expect("a host command list");
-        const CALLS: u32 = 200_000;
-        let t0 = Instant::now();
-        for _ in 0..CALLS {
-            let l6 = list.list.cast::<ID3D12GraphicsCommandList6>().expect("List6");
-            black_box(&l6);
-        }
-        let cast = t0.elapsed().as_secs_f64() * 1e9 / f64::from(CALLS);
-        let t1 = Instant::now();
-        for _ in 0..CALLS {
-            let l6: &ID3D12GraphicsCommandList6 = &list.list7;
-            black_box(l6);
-        }
-        let borrow = t1.elapsed().as_secs_f64() * 1e9 / f64::from(CALLS);
-        println!("mesh draw list: cast + release {cast:.1} ns, borrow of list7 {borrow:.2} ns ({CALLS} calls each)");
-    }
-
-    /// What the memo's owned answer cost against the borrowed one when every
-    /// recording thread answers with the same copy (the fed heap's one Arc):
-    /// a clone and drop of one shared Arc on 8 threads at once, against a
-    /// borrow. `cargo test --release -p larp-gpu --lib benchmark_shared_arc -- --ignored --nocapture`
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_shared_arc_clone_against_borrow() {
-        use std::hint::black_box;
-        use std::sync::Arc;
-        use std::time::Instant;
-        const THREADS: usize = 8;
-        const CALLS: usize = 2_000_000;
-        let shared = Arc::new([0u64; 8]);
-        let run = |clone: bool| {
-            let start = std::sync::Barrier::new(THREADS);
-            let t = Instant::now();
-            std::thread::scope(|s| {
-                for _ in 0..THREADS {
-                    s.spawn(|| {
-                        start.wait();
-                        for _ in 0..CALLS {
-                            if clone {
-                                let c = Arc::clone(&shared);
-                                black_box(&c);
-                            } else {
-                                black_box(&shared);
-                            }
-                        }
-                    });
-                }
-            });
-            t.elapsed().as_secs_f64() * 1e9 / CALLS as f64
-        };
-        let cloned = run(true);
-        let borrowed = run(false);
-        println!(
-            "shared Arc on {THREADS} threads: clone + drop {cloned:.1} ns a call, borrow {borrowed:.2} ns a call (wall time per thread's call)"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -7905,5 +7835,80 @@ mod slot_table_tests {
         s.used = true;
         s.reuse();
         assert!(s.built.words.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod draw_benchmarks {
+    use super::*;
+
+    /// What a mesh draw paid before `dispatch_mesh` took the list as
+    /// `list7`: a QueryInterface for ID3D12GraphicsCommandList6 and its
+    /// Release, against the borrow it takes now. Needs a D3D12 device.
+    /// `cargo test --release -p larp-gpu --lib benchmark_mesh_list_cast -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark: needs a D3D12 device"]
+    fn benchmark_mesh_list_cast_against_list7() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let Some(host) = crate::host::host() else {
+            println!("no host device: nothing measured");
+            return;
+        };
+        let list = host.new_list().expect("a host command list");
+        const CALLS: u32 = 200_000;
+        let t0 = Instant::now();
+        for _ in 0..CALLS {
+            let l6 = list.list.cast::<ID3D12GraphicsCommandList6>().expect("List6");
+            black_box(&l6);
+        }
+        let cast = t0.elapsed().as_secs_f64() * 1e9 / f64::from(CALLS);
+        let t1 = Instant::now();
+        for _ in 0..CALLS {
+            let l6: &ID3D12GraphicsCommandList6 = &list.list7;
+            black_box(l6);
+        }
+        let borrow = t1.elapsed().as_secs_f64() * 1e9 / f64::from(CALLS);
+        println!("mesh draw list: cast + release {cast:.1} ns, borrow of list7 {borrow:.2} ns ({CALLS} calls each)");
+    }
+
+    /// What the memo's owned answer cost against the borrowed one when every
+    /// recording thread answers with the same copy (the fed heap's one Arc):
+    /// a clone and drop of one shared Arc on 8 threads at once, against a
+    /// borrow. `cargo test --release -p larp-gpu --lib benchmark_shared_arc -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_shared_arc_clone_against_borrow() {
+        use std::hint::black_box;
+        use std::sync::Arc;
+        use std::time::Instant;
+        const THREADS: usize = 8;
+        const CALLS: usize = 2_000_000;
+        let shared = Arc::new([0u64; 8]);
+        let run = |clone: bool| {
+            let start = std::sync::Barrier::new(THREADS);
+            let t = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        start.wait();
+                        for _ in 0..CALLS {
+                            if clone {
+                                let c = Arc::clone(&shared);
+                                black_box(&c);
+                            } else {
+                                black_box(&shared);
+                            }
+                        }
+                    });
+                }
+            });
+            t.elapsed().as_secs_f64() * 1e9 / CALLS as f64
+        };
+        let cloned = run(true);
+        let borrowed = run(false);
+        println!(
+            "shared Arc on {THREADS} threads: clone + drop {cloned:.1} ns a call, borrow {borrowed:.2} ns a call (wall time per thread's call)"
+        );
     }
 }
