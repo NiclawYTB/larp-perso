@@ -1,0 +1,24 @@
+Historique des versions (PC : RX 6650 XT 8 Go, Ryzen 5 5600, écran 1920x1080)
+==========================================================================
+
+06/12   larp-amd 4.2 puis 4.3, puis 4.5. wave_lanes = default (64) : 30 fps au lieu d'environ 20. Ombres du soleil
+        en low obligatoires (medium coûte environ 30 ms). FSR ultra performance (rendu 640x368).
+07/12   4.5.1 officielle : la dernière sans flashs. 28,7 fps de moyenne, 18-23 en ville.
+07-08/12  4.6, 4.6-max, 4.6.1-max, 4.6.1-qualite (larp-amd #832/#833/#834/#835/#720, larpcity #3785...) :
+        +2 fps en ville, mais « lumières qui clignotent », puis « que des flashs » (cause trouvée en partie :
+        la liste no_live_quads de la 4.6 ajoute le shader du verre b37565055f2f7d3b ; la corriger ne suffit pas).
+08-09/12  perf-cpu, perf-plus, perf-plus2 (optimisations processeur, PR ChatGPT #5 #6 #7 #11) sur la 4.6.1 :
+        ville dense 23,6 -> 24,8 fps à rendu plus élevé ; copies de buffers 16,1 -> 0,7 Mo/image.
+11/12   perf-plus3 / perf-plus4 (40 PR larpcity, listes différées, #5243) : rien de mesurable, puis plantages
+        de la carte (TDR). larp-amd #144 (sortie 1080p au lieu de 4K) : environ +6 fps.
+11-12/12  Rendu 1600x896 : 4 plantages de la carte en 15 minutes. 1440 et en dessous : pas de plantage lié au rendu.
+12/12   Branches lumiere/lumiere2 (correctifs de reflets, verre, #3251) : toujours des clignotements, un TDR.
+13/12   Retour à la 4.5.1 officielle (« aucun bug de lumière »).
+        - 1440x816, sortie 4K : environ 20 fps.
+        - + #144 + #835 + LARP_CARD_TIMES : contours multicolores puis TDR -> abandonné.
+        - 1152x656 + gpu_debug off + LARP_DSTORAGE_WORKERS=4 : 22 min, médiane 27, ville dense 26,3, p10 22,6,
+          aucune erreur (journal perso/mesures/2026-12-13-451-1152x656.log).
+        - Le même soir, le PC entier s'est coupé (Kernel-Power 41, sans écran bleu) dans une scène calme :
+          a priori matériel (alimentation, chauffe) ou mise en veille de l'écran, pas larp.
+13/12   main = 4.5.1 + #144 + #726 + optimisations processeur reportées de perf-plus2 (voir AGENTS.md),
+        sans aucun changement de shader ni du traducteur. À mesurer à 1152x656, puis à 1440x816.
