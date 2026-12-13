@@ -543,7 +543,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
-        l4.BuildRaytracingAccelerationStructure(&desc, None);
+        list.list7.BuildRaytracingAccelerationStructure(&desc, None);
     }
     list.keep(&scratch);
     list.close();
