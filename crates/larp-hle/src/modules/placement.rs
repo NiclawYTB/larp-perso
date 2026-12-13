@@ -333,14 +333,15 @@ fn raise_frame_thread() {
         return;
     }
     let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
-    if set(current_thread(), PRIORITY_HIGHEST) == 0 {
+    let priority = recording_priority_level();
+    if set(current_thread(), priority) == 0 {
         if RAISED[1].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(error = %std::io::Error::last_os_error(), "frame threads: the host refused to raise one's priority");
         }
         return;
     }
     if RAISED[2].fetch_add(1, Relaxed) == 0 {
-        tracing::info!("frame threads: the layer's raised to the title's task workers' priority (highest) as each starts");
+        tracing::info!(priority, "frame threads: the layer's raised to the title's capped task-worker priority as each starts");
     }
 }
 
@@ -493,8 +494,41 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
 /// task workers (0 to 7).
 const RECORDING_PROCESSORS: u64 = 0x1F00;
 
+/// `THREAD_PRIORITY_ABOVE_NORMAL`.
+const PRIORITY_ABOVE_NORMAL: i32 = 1;
 /// `THREAD_PRIORITY_HIGHEST`.
 const PRIORITY_HIGHEST: i32 = 2;
+
+/// The title's priority cap on hosts with at most twelve logical processors.
+const PRIORITY_CAP_PROCESSORS: u32 = 12;
+
+/// The priority given to the title's recording threads and our frame threads.
+/// The title caps its own workers at ABOVE_NORMAL on hosts with 12 or fewer
+/// logical processors; do not put their dependent threads above that cap.
+fn priority_for(logical_processors: u32) -> i32 {
+    if logical_processors != 0 && logical_processors <= PRIORITY_CAP_PROCESSORS {
+        PRIORITY_ABOVE_NORMAL
+    } else {
+        PRIORITY_HIGHEST
+    }
+}
+
+/// The host's active logical-processor count and the matching title priority
+/// cap, read once before raising the first recording or frame thread.
+fn recording_priority_level() -> i32 {
+    static LEVEL: OnceLock<i32> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        const ALL_PROCESSOR_GROUPS: u16 = u16::MAX;
+        let count = host!("kernel32.dll", "GetActiveProcessorCount": extern "system" fn(u16) -> u32)(ALL_PROCESSOR_GROUPS);
+        let level = priority_for(count);
+        tracing::info!(
+            logical_processors = count,
+            priority = level,
+            "recording and frame threads: priority follows the title's cap"
+        );
+        level
+    })
+}
 
 /// Recording threads raised so far ([`recording_priority`]), raises the host
 /// refused, and the layer's frame threads raised ([`raise_frame_thread`]).
@@ -527,7 +561,8 @@ fn recording_priority(thread: *mut c_void, mask: u64) {
         return;
     }
     let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
-    if set(thread, PRIORITY_HIGHEST) == 0 {
+    let priority = recording_priority_level();
+    if set(thread, priority) == 0 {
         if RAISED[1].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(error = %std::io::Error::last_os_error(), "recording threads: the host refused to raise one's priority");
         }
@@ -535,7 +570,8 @@ fn recording_priority(thread: *mut c_void, mask: u64) {
     }
     if RAISED[0].fetch_add(1, Relaxed) == 0 {
         tracing::info!(
-            "recording threads: raised to the task workers' priority (highest) as the title places each on its \
+            priority,
+            "recording threads: raised to the title's capped task-worker priority as the title places each on its \
              recording processors (LARP_RECORD_PRIORITY=off leaves them)"
         );
     }
@@ -589,5 +625,23 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
         ],
         exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+    }
+}
+
+
+#[cfg(test)]
+mod priority_tests {
+    use super::{PRIORITY_ABOVE_NORMAL, PRIORITY_HIGHEST, priority_for};
+
+    #[test]
+    fn follows_the_title_priority_cap_on_small_hosts() {
+        for processors in [1, 2, 4, 8, 12] {
+            assert_eq!(priority_for(processors), PRIORITY_ABOVE_NORMAL);
+        }
+        for processors in [13, 16, 24, 32, 64] {
+            assert_eq!(priority_for(processors), PRIORITY_HIGHEST);
+        }
+        // If the host cannot report a count, retain the previous safe fallback.
+        assert_eq!(priority_for(0), PRIORITY_HIGHEST);
     }
 }
