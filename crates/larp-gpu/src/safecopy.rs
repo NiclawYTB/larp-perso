@@ -161,8 +161,10 @@ pub(crate) mod how {
 }
 
 /// Outside a step.
+#[cfg(feature = "diagnostics")]
 const NOT_STEP: u8 = u8::MAX;
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// In a copy or fill step: [`how::NONE`] until its first read says how
     /// it went; [`NOT_STEP`] outside one.
@@ -181,6 +183,7 @@ impl Step {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 impl Drop for Step {
     fn drop(&mut self) {
         STEP.with(|s| s.set(NOT_STEP));
@@ -190,17 +193,21 @@ impl Drop for Step {
 /// Reads of title memory on this thread are a copy or fill step's until
 /// what it returns is dropped.
 pub(crate) fn step() -> Step {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| s.set(how::NONE));
     Step(())
 }
 
 /// Notes how a read went, if it is a step's first.
 pub(crate) fn step_read(how: u8) {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| {
         if s.get() == how::NONE {
             s.set(how);
         }
     });
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = how;
 }
 
 /// Diagnostics: copy and fill steps since the last line, by producer
