@@ -323,8 +323,8 @@ fn frame_thread() {
 
 /// The calling frame thread of the layer's (the relay, its helper and the
 /// lander, the shadow refresh workers, the texture thread, the frame pacer)
-/// is raised to the priority of the title's task workers and recording
-/// threads (highest), with [`recording_on`]: the render thread's chain waits
+/// is raised to the priority cap used for the title's task workers and
+/// recording threads, with [`recording_on`]: the render thread's chain waits
 /// on them, and at normal priority, under some two dozen threads of the
 /// title's raised above it, one runnable can wait for a processor while
 /// that chain waits on it.
@@ -548,8 +548,8 @@ fn recording_on() -> bool {
 }
 
 /// A thread the title places on its recording processors alone is raised to
-/// the priority of its task workers (highest; the recording threads are
-/// normal): on the console the two kinds run on processors of their own,
+/// the priority cap used for its task workers (the recording threads are
+/// normally lower): on the console the two kinds run on processors of their own,
 /// and the priorities between them never meet; on a host they share cores,
 /// and the next frame's task workers, started while a frame's render phases
 /// are recorded, took the cores from the recording threads, which wait on
