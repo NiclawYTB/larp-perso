@@ -6,7 +6,7 @@
 //! guards).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
@@ -20,7 +20,7 @@ struct Views {
     by_bytes: BTreeMap<(usize, u64), BTreeSet<usize>>,
 }
 
-static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() });
+static VIEWS: RwLock<Views> = RwLock::new(Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() });
 
 /// The unit of [`Views::by_bytes`]: the write guards' block.
 const ALIAS_BLOCK: usize = 64 << 10;
@@ -62,15 +62,20 @@ pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
         .unwrap_or_default()
 }
 
-fn views() -> std::sync::MutexGuard<'static, Views> {
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner())
+fn views() -> RwLockReadGuard<'static, Views> {
+    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The exclusive view used only while the runtime changes its mappings.
+fn views_mut() -> RwLockWriteGuard<'static, Views> {
+    VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
-        let mut v = views();
+        let mut v = views_mut();
         if let Some(old) = v.views.insert(at, (len, section, offset)) {
             v.index(at, old, false);
         }
@@ -86,7 +91,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views();
+    let mut v = views_mut();
     if v.views.is_empty() {
         return;
     }
