@@ -73,6 +73,7 @@ thread_local! {
     /// textures its views move to unordered access, and those it reads
     /// through a view in another format that is a view of the texture
     /// itself (`crate::formatviews`).
+    static CAST_USE_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CAST_USE: std::cell::RefCell<CastUse> = const {
         std::cell::RefCell::new(CastUse {
             written: Vec::new(),
@@ -3092,7 +3093,10 @@ impl State {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
         let l = &list.list;
-        CAST_USE.with_borrow_mut(CastUse::clear);
+        if CAST_USE_DIRTY.get() {
+            CAST_USE.with_borrow_mut(CastUse::clear);
+            CAST_USE_DIRTY.set(false);
+        }
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
@@ -7187,7 +7191,11 @@ fn readable(
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
                 // the command's use of it is the write, as the console
                 // reads the memory as it is.
-                let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
+                let written_here = side.cast && {
+                    #[cfg(feature = "diagnostics")]
+                    CAST_USE_DIRTY.set(true);
+                    CAST_USE.with_borrow_mut(|c| c.read(*resource))
+                };
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
                     list.uses(this, copy, SHADER_READ);
@@ -7242,7 +7250,10 @@ fn readable(
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
                     Some(twin) => list.holds_twin(twin),
-                    None => CAST_USE.with_borrow_mut(|c| c.wrote(*resource)),
+                    None => {
+                        CAST_USE_DIRTY.set(true);
+                        CAST_USE.with_borrow_mut(|c| c.wrote(*resource));
+                    }
                 }
             }
         }
